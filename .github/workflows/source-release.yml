@@ -1,0 +1,52 @@
+name: Shared source release
+on:
+  push:
+    branches: [develop]
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish native-tested shared source snapshot on exact release branch
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a
+      - run: ./gradlew test --stacktrace
+  publish:
+    if: github.server_url == 'https://github.com' && github.event_name == 'workflow_dispatch' && inputs.publish && github.ref_type == 'branch' && contains(fromJSON('["unstable","testing","stable"]'), github.ref_name)
+    needs: validate
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Publish immutable native-tested shared source snapshot
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$GITHUB_REF_NAME" --jq .object.sha)" = "$GITHUB_SHA"
+          tag="source-$GITHUB_REF_NAME-$GITHUB_SHA"
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" >/dev/null 2>&1; then exit 1; fi
+          mkdir out
+          git archive --format=tar.gz --prefix="${GITHUB_REPOSITORY##*/}-$GITHUB_SHA/" HEAD > out/shared-source.tar.gz
+          printf '%s\n' "$GITHUB_SHA" > out/source-revision.txt
+          (cd out && sha256sum shared-source.tar.gz source-revision.txt > SHA256SUMS)
+          args=(--repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Shared source ($GITHUB_REF_NAME)" --notes "Existing native JVM unit tests passed on exact $GITHUB_REF_NAME revision $GITHUB_SHA. Shared source snapshot, not an installable application or binary; no declared library version.")
+          if [[ "$GITHUB_REF_NAME" == stable ]]; then args+=(--latest); else args+=(--prerelease --latest=false); fi
+          gh release create "$tag" out/* "${args[@]}"
